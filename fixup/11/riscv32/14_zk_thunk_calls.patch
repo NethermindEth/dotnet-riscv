@@ -1,0 +1,315 @@
+riscv64 zkVM: calls to ZisK library routines kill only the registers the routine writes (JitZkThunkCallPInvokes)
+
+A ZisK library routine that is not inline (the U256 division family, exp) is reached through a
+thunk, `csrrs x0, id, x0; ret`: the transpiler turns the CSR access into a jump to the routine,
+which returns through ra. The call must stay a call, but the routines are leaves that write few
+registers: the unsigned division writes t0 and a0, the signed ones also a4-a7. An ordinary call
+kills every caller-saved register, so a handler that divides saves its live values in s registers
+and gets a larger frame.
+
+JitZkThunkCallPInvokes ("entrypoint:id[:written],...", default empty = unchanged) lists the
+P/Invokes of such routines. Each stays a call, with no GC transition, and kills a0 and the
+registers in `written`, a mask of x-register numbers. Without `written`, or with a mask that names
+a register a call may not change, it kills what any call does: the ZisK contract promises only
+that, so a guest gives the mask for the routines of the ZisK version it pins.
+
+zkCsrInConfig now reads an optional second hex field. A malformed field makes the entry invalid
+for every caller, so the entry is then an ordinary call everywhere.
+
+On the Nethermind ZisK guest, with div `:420` and sdiv/smod `:3c420` (ZisK 1.4): -0.159% cost over
+6 Sepolia blocks, SDIV over 60M gas of divisions -4.5%.
+
+Regression test: tools/tests/ZiskCalls
+
+diff --git a/src/coreclr/jit/codegenriscv64.cpp b/src/coreclr/jit/codegenriscv64.cpp
+index 368aedf5a..d5dd817f4 100644
+--- a/src/coreclr/jit/codegenriscv64.cpp
++++ b/src/coreclr/jit/codegenriscv64.cpp
+@@ -6241,8 +6241,9 @@ void CodeGen::genCall(GenTreeCall* call)
+         }
+         else if (call->IsUnmanaged() && (m_compiler->zkCsrForPInvoke(call) >= 0))
+         {
+-            // A precompile CSR write (JitZkCsrPInvokes) changes no register (see LSRA's kill set).
+-            callKillMask = m_compiler->zkIsDelegationPInvoke(call) ? (RBM_A0 | RBM_A1 | RBM_A2) : RBM_NONE;
++            // A precompile CSR write changes no register, a delegation or a library routine only some (see LSRA's
++            // kill set).
++            callKillMask = m_compiler->zkCsrPInvokeKillMask(call);
+         }
+         if ((call->gtCallMoreFlags & GTF_CALL_M_ZK_HANDLER) != 0)
+         {
+@@ -6303,8 +6304,8 @@ void CodeGen::genCall(GenTreeCall* call)
+     }
+     else if (call->IsUnmanaged() && (m_compiler->zkCsrForPInvoke(call) >= 0))
+     {
+-        // zkVM precompile CSR write: no registers are killed; an Airbender delegation changes a0 and a2.
+-        killMask = m_compiler->zkIsDelegationPInvoke(call) ? (RBM_A0 | RBM_A1 | RBM_A2) : RBM_NONE;
++        // zkVM precompile CSR write: no registers are killed; a delegation or a library routine changes only some.
++        killMask = m_compiler->zkCsrPInvokeKillMask(call);
+     }
+ 
+     assert((gcInfo.gcRegGCrefSetCur & killMask) == 0);
+@@ -6427,8 +6428,10 @@ void CodeGen::genCallInstruction(GenTreeCall* call)
+     // zkVM: a listed precompile P/Invoke is the CSR write itself (see JitZkCsrPInvokes). The
+     // single argument, the operand address, is already in its ABI register; no call, no
+     // return value, no registers changed, and nothing for the GC to see.
++    // A ZisK library routine (JitZkThunkCallPInvokes) returns through ra, so it stays a call to its thunk;
++    // only its kill set is narrower.
+     const int zkCsr = m_compiler->zkCsrForPInvoke(call);
+-    if (zkCsr >= 0)
++    if ((zkCsr >= 0) && !m_compiler->zkIsThunkCallPInvoke(call))
+     {
+         if (m_compiler->zkIsDelegationPInvoke(call))
+         {
+@@ -7700,7 +7703,8 @@ void CodeGen::genComputeLeafRaElision()
+             // zkVM: a precompile P/Invoke emitted as a CSR write (JitZkCsrPInvokes) is not a call
+             // and leaves RA alone.
+             if ((node->OperIs(GT_CALL) && !node->AsCall()->IsFastTailCall() &&
+-                 (m_compiler->zkCsrForPInvoke(node->AsCall()) < 0)) ||
++                 ((m_compiler->zkCsrForPInvoke(node->AsCall()) < 0) ||
++                  m_compiler->zkIsThunkCallPInvoke(node->AsCall()))) ||
+                 node->OperIs(GT_JMP, GT_INTRINSIC))
+             {
+                 return;
+diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
+index a08cf9625..d50a7a57c 100644
+--- a/src/coreclr/jit/compiler.h
++++ b/src/coreclr/jit/compiler.h
+@@ -7425,6 +7425,8 @@ private:
+     bool     compZkHandlerConv = false; // JitZkHandlerConv: this method takes its arguments in s1-s8
+     bool     zkIsCsrPInvokeTarget(GenTreeCall* call);
+     bool     zkIsDelegationPInvoke(GenTreeCall* call);
++    bool      zkIsThunkCallPInvoke(GenTreeCall* call);
++    regMaskTP zkCsrPInvokeKillMask(GenTreeCall* call);
+     bool     zkInitBlkUsesMemsetCsr(GenTreeBlk* blk, bool* needsAddrReg);
+     bool     zkCpBlkUsesMemcpyCsr(GenTreeBlk* blk, bool* needsDstReg, bool* needsSrcReg);
+ #endif
+diff --git a/src/coreclr/jit/jitconfigvalues.h b/src/coreclr/jit/jitconfigvalues.h
+index 074ddb26c..239e33c10 100644
+--- a/src/coreclr/jit/jitconfigvalues.h
++++ b/src/coreclr/jit/jitconfigvalues.h
+@@ -596,6 +596,13 @@ RELEASE_CONFIG_STRING(JitZkCsrPInvokes, "JitZkCsrPInvokes")
+ //   csrrwi x0, 0x8C0, 19; csrrs x0, 0x815, arg2; addi x0, arg2, 64`. The hint is unchecked: the caller verifies it.
+ // Empty (the default) leaves every P/Invoke a call.
+ RELEASE_CONFIG_STRING(JitZkInlineCallPInvokes, "JitZkInlineCallPInvokes")
++// zkVM (ZisK): entries "entrypoint:id[:written]" (hex, ','-separated) name the P/Invokes of ZisK library routines
++// (zkvmcall ids 0x850-0x8BF) whose thunk the guest links (`csrrs x0, id, x0; ret`). Each stays a call to its thunk,
++// as the routine returns through ra, but kills only the registers the routine writes: `written` is a mask of
++// x-register numbers (bit 5 = t0, bit 10 = a0) and a0, which holds the status, is always killed. Without `written`, or
++// with a register a call may not change, the call kills what any call does. The ZisK contract promises only that; a
++// guest gives `written` for the routines of the ZisK version it pins. Empty (the default) leaves every P/Invoke a call.
++RELEASE_CONFIG_STRING(JitZkThunkCallPInvokes, "JitZkThunkCallPInvokes")
+ // zkVM (Airbender): a delegation runs when a CSR is accessed with its operands already in x10-x12, and
+ // writes its result flag back to x12. Entries "entrypoint:csr" (csr in hex, ','-separated) name the
+ // three-argument P/Invokes to emit as `csrrw x0, csr, x0` (then `mv a0, a2` for a used result) instead
+diff --git a/src/coreclr/jit/lsrabuild.cpp b/src/coreclr/jit/lsrabuild.cpp
+index 031c99aae..b08c26d10 100644
+--- a/src/coreclr/jit/lsrabuild.cpp
++++ b/src/coreclr/jit/lsrabuild.cpp
+@@ -803,7 +803,7 @@ regMaskTP LinearScan::getKillSetForCall(GenTreeCall* call)
+     // killed too, so an interval live across it is kept out of every operand register rather than spilled there.
+     if (call->IsUnmanaged() && (m_compiler->zkCsrForPInvoke(call) >= 0))
+     {
+-        return m_compiler->zkIsDelegationPInvoke(call) ? (RBM_A0 | RBM_A1 | RBM_A2) : RBM_NONE;
++        return m_compiler->zkCsrPInvokeKillMask(call);
+     }
+ #endif
+ 
+diff --git a/src/coreclr/jit/morph.cpp b/src/coreclr/jit/morph.cpp
+index 9f9bb46f7..f597c2fb6 100644
+--- a/src/coreclr/jit/morph.cpp
++++ b/src/coreclr/jit/morph.cpp
+@@ -6409,7 +6409,7 @@ void Compiler::fgMorphTailCallViaJitHelper(GenTreeCall* call)
+ //    The CSR number when `call` is an unmanaged call whose entry point is listed in
+ //    JitZkCsrPInvokes and takes one argument (the operand address) or three (the ZisK DMA
+ //    copy shape: destination, source, length), or listed in JitZkInlineCallPInvokes with the
+-//    arguments its form takes; otherwise -1.
++//    arguments its form takes, or listed in JitZkThunkCallPInvokes; otherwise -1.
+ //
+ // Notes:
+ //    See JitZkCsrPInvokes. The decision is purely name based, so it is cheap enough to ask
+@@ -6520,8 +6520,45 @@ bool Compiler::zkCpBlkUsesMemcpyCsr(GenTreeBlk* blk, bool* needsDstReg, bool* ne
+     return addrOk(src->AsIndir()->Addr(), needsSrcReg);
+ }
+ 
+-// zkCsrInConfig: the CSR `cfg` ("entrypoint:csr,..." with csr in hex) gives the P/Invoke `call`, or -1.
+-static int zkCsrInConfig(Compiler* comp, GenTreeCall* call, const char* cfg)
++// zkParseHex: the hex number in [from, to), if it is one no greater than `limit`.
++static bool zkParseHex(const char* from, const char* to, uint64_t limit, uint64_t* value)
++{
++    *value = 0;
++    for (const char* q = from; q < to; q++)
++    {
++        int digit;
++        if ((*q >= '0') && (*q <= '9'))
++        {
++            digit = *q - '0';
++        }
++        else if ((*q >= 'a') && (*q <= 'f'))
++        {
++            digit = *q - 'a' + 10;
++        }
++        else if ((*q >= 'A') && (*q <= 'F'))
++        {
++            digit = *q - 'A' + 10;
++        }
++        else
++        {
++            return false;
++        }
++        if (*value > (limit >> 4))
++        {
++            return false;
++        }
++        *value = (*value << 4) | (uint64_t)digit;
++        if (*value > limit)
++        {
++            return false;
++        }
++    }
++    return from < to;
++}
++
++// zkCsrInConfig: the CSR `cfg` ("entrypoint:csr[:field],..." with csr and field in hex) gives the P/Invoke
++// `call`, or -1. `field`, if asked for, gets the entry's second number, or UINT64_MAX when it has none.
++static int zkCsrInConfig(Compiler* comp, GenTreeCall* call, const char* cfg, uint64_t* field = nullptr)
+ {
+     if ((cfg == nullptr) || (*cfg == '\0'))
+     {
+@@ -6559,44 +6596,40 @@ static int zkCsrInConfig(Compiler* comp, GenTreeCall* call, const char* cfg)
+             entryEnd++;
+         }
+ 
+-        const char* colon = nullptr;
++        // An entry point name has no ':', so the first one ends it; a second one starts the optional field.
++        const char* colon    = nullptr;
++        const char* csrEnd   = entryEnd;
+         for (const char* q = p; q < entryEnd; q++)
+         {
+             if (*q == ':')
+             {
++                if (colon != nullptr)
++                {
++                    csrEnd = q;
++                    break;
++                }
+                 colon = q;
+             }
+         }
+ 
+         if ((colon != nullptr) && ((size_t)(colon - p) == nameLen) && (strncmp(name, p, nameLen) == 0))
+         {
+-            int value = 0;
+-            for (const char* q = colon + 1; q < entryEnd; q++)
++            uint64_t value;
++            if (!zkParseHex(colon + 1, csrEnd, 0xFFF, &value))
+             {
+-                int digit;
+-                if ((*q >= '0') && (*q <= '9'))
+-                {
+-                    digit = *q - '0';
+-                }
+-                else if ((*q >= 'a') && (*q <= 'f'))
+-                {
+-                    digit = *q - 'a' + 10;
+-                }
+-                else if ((*q >= 'A') && (*q <= 'F'))
+-                {
+-                    digit = *q - 'A' + 10;
+-                }
+-                else
+-                {
+-                    return -1;
+-                }
+-                value = (value << 4) | digit;
+-                if (value > 0xFFF)
+-                {
+-                    return -1;
+-                }
++                return -1;
++            }
++            // A malformed field makes the whole entry invalid for every caller, whether it asks for the field or not.
++            uint64_t second = UINT64_MAX;
++            if ((csrEnd < entryEnd) && !zkParseHex(csrEnd + 1, entryEnd, UINT32_MAX, &second))
++            {
++                return -1;
++            }
++            if (field != nullptr)
++            {
++                *field = second;
+             }
+-            return (colon + 1 < entryEnd) ? value : -1;
++            return (int)value;
+         }
+ 
+         p = (*entryEnd == ',') ? entryEnd + 1 : entryEnd;
+@@ -6622,6 +6655,12 @@ int Compiler::zkCsrForPInvoke(GenTreeCall* call)
+     {
+         return zkInlineCallTakes(csr, argCount) ? csr : -1;
+     }
++    // A ZisK library routine (JitZkThunkCallPInvokes) takes its arguments in a0-a7, as any call.
++    csr = zkCsrInConfig(this, call, JitConfig.JitZkThunkCallPInvokes());
++    if (csr >= 0)
++    {
++        return ((csr >= ZK_ZKVMCALL_FIRST) && (csr <= ZK_ZKVMCALL_LAST) && (argCount <= MAX_REG_ARG)) ? csr : -1;
++    }
+     if ((argCount != 1) && (argCount != 3))
+     {
+         return -1;
+@@ -6670,6 +6709,7 @@ bool Compiler::zkIsCsrPInvokeTarget(GenTreeCall* call)
+ {
+     return (call->gtCallMethHnd != nullptr) && ((zkCsrInConfig(this, call, JitConfig.JitZkCsrPInvokes()) >= 0) ||
+                                                 (zkCsrInConfig(this, call, JitConfig.JitZkInlineCallPInvokes()) >= 0) ||
++                                                (zkCsrInConfig(this, call, JitConfig.JitZkThunkCallPInvokes()) >= 0) ||
+                                                 (zkCsrInConfig(this, call, JitConfig.JitZkDelegationPInvokes()) >= 0));
+ }
+ 
+@@ -6695,6 +6735,49 @@ bool Compiler::zkIsInlineCallPInvoke(GenTreeCall* call)
+     return (zkCsrForPInvoke(call) >= 0) && (zkCsrInConfig(this, call, JitConfig.JitZkInlineCallPInvokes()) >= 0);
+ }
+ 
++//------------------------------------------------------------------------
++// zkIsThunkCallPInvoke: is `call` a P/Invoke listed in JitZkThunkCallPInvokes, a call to the thunk of a ZisK
++//   library routine?
++//
++bool Compiler::zkIsThunkCallPInvoke(GenTreeCall* call)
++{
++    return (zkCsrForPInvoke(call) >= 0) && (zkCsrInConfig(this, call, JitConfig.JitZkInlineCallPInvokes()) < 0) &&
++           (zkCsrInConfig(this, call, JitConfig.JitZkThunkCallPInvokes()) >= 0);
++}
++
++//------------------------------------------------------------------------
++// zkCsrPInvokeKillMask: the registers a P/Invoke that zkCsrForPInvoke lists changes.
++//
++regMaskTP Compiler::zkCsrPInvokeKillMask(GenTreeCall* call)
++{
++    if (zkIsDelegationPInvoke(call))
++    {
++        return RBM_A0 | RBM_A1 | RBM_A2;
++    }
++    if (!zkIsThunkCallPInvoke(call))
++    {
++        // A CSR access, or an inline sequence: it writes memory only.
++        return RBM_NONE;
++    }
++
++    uint64_t written = UINT64_MAX;
++    zkCsrInConfig(this, call, JitConfig.JitZkThunkCallPInvokes(), &written);
++    if (written == UINT64_MAX)
++    {
++        return RBM_CALLEE_TRASH;
++    }
++    regMaskTP kill = RBM_A0;
++    for (unsigned reg = 1; reg < 32; reg++)
++    {
++        if ((written & ((uint64_t)1 << reg)) != 0)
++        {
++            kill |= genRegMask((regNumber)reg);
++        }
++    }
++    // A routine may change only what a call may; otherwise the mask is wrong and is not trusted.
++    return ((kill & ~RBM_INT_CALLEE_TRASH) == RBM_NONE) ? kill : RBM_CALLEE_TRASH;
++}
++
+ //------------------------------------------------------------------------
+ // zkIsDelegationPInvoke: is `call` a P/Invoke listed in JitZkDelegationPInvokes, emitted as an
+ //   Airbender delegation (`csrrw x0, csr, x0` on a0-a2, result flag in a2)?

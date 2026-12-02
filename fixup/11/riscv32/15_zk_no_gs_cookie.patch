@@ -1,0 +1,47 @@
+riscv64 zkVM: no GS security cookie under JitZkNoGSCookie
+
+The JIT guards a method with a local buffer by a stack canary: the prolog stores a copy of a
+global cookie, the epilog loads both and compares, and a mismatch fails fast. A zkVM guest is one
+deterministic thread that proves its own execution, so a canary checks nothing there, and every such
+method pays two loads, a store and a branch.
+
+JitZkNoGSCookie=1 (default 0 = unchanged) makes compGSSecurityCheck false, as for a target that
+does not enable the check.
+
+On the Nethermind ZisK guest: -0.045% cost over 8 mainnet blocks, -0.060% over 6 Sepolia blocks.
+
+Regression test: tools/tests/ZiskCalls
+
+diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
+index d50a7a57c..acd167beb 100644
+--- a/src/coreclr/jit/compiler.h
++++ b/src/coreclr/jit/compiler.h
+@@ -11246,6 +11246,15 @@ public:
+         INDEBUG(compGSSecurityCheckBlocker = "Not currently enabled for Wasm";)
+         return false;
+ #endif
++#if defined(TARGET_RISCV)
++        // zkVM: a deterministic single-threaded guest proves its own execution; a stack canary checks nothing there
++        // and costs every method with a local buffer a load, a store and a compare.
++        if (JitConfig.JitZkNoGSCookie() != 0)
++        {
++            INDEBUG(compGSSecurityCheckBlocker = "JitZkNoGSCookie";)
++            return false;
++        }
++#endif
+ 
+         if (opts.compDbgEnC)
+         {
+diff --git a/src/coreclr/jit/jitconfigvalues.h b/src/coreclr/jit/jitconfigvalues.h
+index 239e33c10..82f71a9cf 100644
+--- a/src/coreclr/jit/jitconfigvalues.h
++++ b/src/coreclr/jit/jitconfigvalues.h
+@@ -603,6 +603,8 @@ RELEASE_CONFIG_STRING(JitZkInlineCallPInvokes, "JitZkInlineCallPInvokes")
+ // with a register a call may not change, the call kills what any call does. The ZisK contract promises only that; a
+ // guest gives `written` for the routines of the ZisK version it pins. Empty (the default) leaves every P/Invoke a call.
+ RELEASE_CONFIG_STRING(JitZkThunkCallPInvokes, "JitZkThunkCallPInvokes")
++// zkVM: emit no GS security cookie (stack canary) in any method.
++RELEASE_CONFIG_INTEGER(JitZkNoGSCookie, "JitZkNoGSCookie", 0)
+ // zkVM (Airbender): a delegation runs when a CSR is accessed with its operands already in x10-x12, and
+ // writes its result flag back to x12. Entries "entrypoint:csr" (csr in hex, ','-separated) name the
+ // three-argument P/Invokes to emit as `csrrw x0, csr, x0` (then `mv a0, a2` for a used result) instead

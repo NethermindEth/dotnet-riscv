@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Check the ZisK call and copy forms of the riscv64 JIT with a bflat SDK built from this patch series."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+source = """using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+unsafe static class Program
+{
+    [DllImport("*")] static extern int zkvm_u256_le_add(ulong* a, ulong* b, ulong* result);
+    [DllImport("*")] static extern int CompareWords(ulong* a, ulong* b);
+    [DllImport("*")] static extern void DivisionHint(ulong* a, ulong* b, ulong* words);
+    [DllImport("*")] static extern int zkvm_u256_le_div(ulong* a, ulong* b, ulong* quotient);
+    [DllImport("*")] static extern int zkvm_u256_le_sdiv(ulong* a, ulong* b, ulong* quotient);
+
+    struct Words { public ulong A, B, C, D, E, F, G, H; }
+
+    // The operands are in a1, a0, a2, out of the ABI order: an inline call reads them where they are.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Add(ulong* b, ulong* a, ulong* result) => zkvm_u256_le_add(a, b, result);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Compare(ulong* a, ulong* b) => CompareWords(a, b);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void Hint(ulong* a, ulong* b, ulong* words) => DivisionHint(a, b, words);
+
+    // `keep` is live across the call: a kill set without a3 lets it stay there, a full one moves it to s1.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ulong Divide(ulong* a, ulong* b, ulong* quotient, ulong keep) => (ulong)zkvm_u256_le_div(a, b, quotient) + keep;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ulong DivideSigned(ulong* a, ulong* b, ulong* quotient, ulong keep) => (ulong)zkvm_u256_le_sdiv(a, b, quotient) + keep;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void Copy(Words* destination, Words* source) => *destination = *source;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void Fill(byte* buffer) => buffer[0] = 1;
+
+    // A local buffer: the method a GS cookie guards.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Guarded(int index)
+    {
+        byte* buffer = stackalloc byte[64];
+        Fill(buffer);
+        return buffer[index & 63];
+    }
+
+    static int Main(string[] args)
+    {
+        ulong* w = stackalloc ulong[16];
+        Copy((Words*)w, (Words*)(w + 8));
+        Hint(w, w + 4, w + 8);
+        return Add(w, w + 4, w + 8) + Compare(w, w + 4) + (int)Divide(w, w + 4, w + 8, (ulong)args.Length) +
+               (int)DivideSigned(w, w + 4, w + 8, (ulong)args.Length) + Guarded(args.Length);
+    }
+}
+"""
+
+ZK_OPTIONS = [
+    "JitZkMemcpyCsr=1",
+    "JitZkInlineCallPInvokes=zkvm_u256_le_add:886,CompareWords:814,DivisionHint:8c0",
+    # t0 and a0 for the unsigned routine; the signed one gives no mask and kills what any call does.
+    "JitZkThunkCallPInvokes=zkvm_u256_le_div:880:420,zkvm_u256_le_sdiv:883",
+    "JitZkNoGSCookie=1",
+]
+
+# Each check: method, pattern (multi-line regex over its instructions), whether it must match with the options on
+# and with them off.
+CHECKS = [
+    # The inline body sets no status: the declared one reads ZKVM_EOK.
+    ("Add", r"csrs\s+0x886, a1\ncsrs\s+0x8e0, a0\ncsrs\s+0x8e1, a2\n(li\s+a0, 0x0|mv\s+a0, zero)\n", True, False),
+    ("Add", r"\bjalr?\b", False, True),
+    ("Compare", r"csrr?s\s+a0, 0x814, a1\naddi\s+zero, a0, 0x20\n", True, False),
+    ("Hint", r"csrs\s+0x8f2, a0\ncsrs\s+0x8f2, a1\ncsrwi\s+0x8c0, 0x13\ncsrs\s+0x815, a2\naddi\s+zero, a2, 0x40\n",
+     True, False),
+    ("Divide", r"\bjalr?\b", True, True),
+    ("Divide", r"\bs1\b", False, True),
+    ("DivideSigned", r"\bs1\b", True, True),
+    ("Copy", r"csrs\s+0x813, \w+\naddi\s+zero, \w+, 0x40\n", True, False),
+    ("Guarded", r"__security_cookie", False, True),
+]
+
+
+def method_body(asm, name):
+    """The instructions of a method, one per line as "mnemonic operands", and the symbols of its relocations.
+    llvm-objdump splits a method at each local label (.Lpcrel_hi*), so the body runs to the next global symbol."""
+    lines = None
+    for line in asm.splitlines():
+        label = re.match(r"^[0-9a-f]+ <([^>]*)>:$", line)
+        if label:
+            if lines is not None and not label[1].startswith(".L"):
+                break
+            if re.search(r"Program__" + name + "$", label[1]):
+                lines = []
+            continue
+        if lines is None or not line.strip():
+            continue
+        relocation = re.search(r"R_RISCV_\w+\s+(\S+)", line)
+        if relocation:
+            lines.append(relocation[1])
+        else:
+            parts = line.split("\t")
+            lines.append(" ".join(p.strip() for p in parts[1:] if p.strip()))
+    if lines is None:
+        raise RuntimeError(f"{name} missing from object")
+    return "\n".join(lines) + "\n"
+
+
+with tempfile.TemporaryDirectory() as directory:
+    work = Path(directory)
+    (work / "probe.cs").write_text(source)
+    for enabled in (False, True):
+        options = [arg for option in (ZK_OPTIONS if enabled else []) for arg in ("--codegenopt", option)]
+        subprocess.run([os.environ.get("BFLAT", "bflat"), "build", "--arch", "riscv64", "--os", "linux",
+                        "--libc", "musl", "--stdlib", "dotnet", "-c", "-Ot", "--no-reflection", "--no-pie",
+                        *options, "-o", "probe.o", "probe.cs"], cwd=work, check=True)
+        asm = subprocess.check_output([os.environ.get("OBJDUMP", "llvm-objdump"), "-d", "-r", "--no-show-raw-insn",
+                                       "probe.o"], cwd=work, text=True)
+        failed = False
+        for name, pattern, on, off in CHECKS:
+            body = method_body(asm, name)
+            if bool(re.search(pattern, body)) != (on if enabled else off):
+                print(f"options {'on' if enabled else 'off'}: {name} {'lacks' if (on if enabled else off) else 'has'}"
+                      f" /{pattern}/\n{body}", flush=True)
+                failed = True
+        if failed:
+            raise SystemExit(1)
+        print(f"options {'on' if enabled else 'off'}: passed", flush=True)

@@ -1,0 +1,43 @@
+riscv64 zkVM: a ZisK DMA copy of constant length up to 2047 bytes takes the length as an immediate
+
+JitZkMemcpyCsr emits an unrolled block copy as the ZisK DMA sequence `csrrs x0, 0x813, src;
+add x0, dst, len`, with the length loaded into a register first. ZisK also has the immediate form
+`csrrs x0, 0x813, src; addi x0, dst, len` for a length up to 2047: the transpiler makes it one
+dma_xmemcpy, where the register form is a dma_memcpy that also stores the length to a parameter
+slot. A block copy of constant length that fits the immediate now takes the addi form, and needs no
+li of the length.
+
+On the Nethermind ZisK guest: -0.78% proving cost over 8 mainnet blocks, -0.82% over 6 Sepolia
+blocks.
+
+Regression test: tools/tests/ZiskCalls
+
+diff --git a/src/coreclr/jit/codegenriscv64.cpp b/src/coreclr/jit/codegenriscv64.cpp
+index 6adc7bb56..aae8205da 100644
+--- a/src/coreclr/jit/codegenriscv64.cpp
++++ b/src/coreclr/jit/codegenriscv64.cpp
+@@ -5888,9 +5888,22 @@ void CodeGen::genCodeForCpBlkUnroll(GenTreeBlk* cpBlkNode)
+             }
+         }
+         assert((dstReg != REG_NA) && (srcReg != REG_NA));
+-        instGen_Set_Reg_To_Imm(EA_PTRSIZE, lenReg, (ssize_t)size);
++        // A length that fits an immediate takes the addi form, which ZisK runs as one dma_xmemcpy step;
++        // the add form also stores the length to a parameter slot first.
++        const bool lengthIsImmediate = emitter::isValidSimm12((ssize_t)size);
++        if (!lengthIsImmediate)
++        {
++            instGen_Set_Reg_To_Imm(EA_PTRSIZE, lenReg, (ssize_t)size);
++        }
+         emit->emitIns_R_R_I(INS_csrrs, EA_8BYTE, REG_ZERO, srcReg, 0x813);
+-        emit->emitIns_R_R_R(INS_add, EA_8BYTE, REG_ZERO, dstReg, lenReg);
++        if (lengthIsImmediate)
++        {
++            emit->emitIns_R_R_I(INS_addi, EA_8BYTE, REG_ZERO, dstReg, (ssize_t)size);
++        }
++        else
++        {
++            emit->emitIns_R_R_R(INS_add, EA_8BYTE, REG_ZERO, dstReg, lenReg);
++        }
+         return;
+     }
+ 
