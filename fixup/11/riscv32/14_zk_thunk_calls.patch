@@ -22,7 +22,7 @@ On the Nethermind ZisK guest, with div `:420` and sdiv/smod `:3c420` (ZisK 1.4):
 Regression test: tools/tests/ZiskCalls
 
 diff --git a/src/coreclr/jit/codegenriscv64.cpp b/src/coreclr/jit/codegenriscv64.cpp
-index 368aedf5a..d5dd817f4 100644
+index 3ecac8df4..b7bd0dc89 100644
 --- a/src/coreclr/jit/codegenriscv64.cpp
 +++ b/src/coreclr/jit/codegenriscv64.cpp
 @@ -6241,8 +6241,9 @@ void CodeGen::genCall(GenTreeCall* call)
@@ -71,12 +71,12 @@ index 368aedf5a..d5dd817f4 100644
              {
                  return;
 diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
-index a08cf9625..d50a7a57c 100644
+index 7700bb2c5..e8cb92908 100644
 --- a/src/coreclr/jit/compiler.h
 +++ b/src/coreclr/jit/compiler.h
 @@ -7425,6 +7425,8 @@ private:
      bool     compZkHandlerConv = false; // JitZkHandlerConv: this method takes its arguments in s1-s8
-     bool     zkIsCsrPInvokeTarget(GenTreeCall* call);
+     int      zkCsrForPInvokeTarget(GenTreeCall* call, unsigned argCount);
      bool     zkIsDelegationPInvoke(GenTreeCall* call);
 +    bool      zkIsThunkCallPInvoke(GenTreeCall* call);
 +    regMaskTP zkCsrPInvokeKillMask(GenTreeCall* call);
@@ -84,7 +84,7 @@ index a08cf9625..d50a7a57c 100644
      bool     zkCpBlkUsesMemcpyCsr(GenTreeBlk* blk, bool* needsDstReg, bool* needsSrcReg);
  #endif
 diff --git a/src/coreclr/jit/jitconfigvalues.h b/src/coreclr/jit/jitconfigvalues.h
-index 074ddb26c..239e33c10 100644
+index 9f8552d35..67514e75e 100644
 --- a/src/coreclr/jit/jitconfigvalues.h
 +++ b/src/coreclr/jit/jitconfigvalues.h
 @@ -596,6 +596,13 @@ RELEASE_CONFIG_STRING(JitZkCsrPInvokes, "JitZkCsrPInvokes")
@@ -115,7 +115,7 @@ index 031c99aae..b08c26d10 100644
  #endif
  
 diff --git a/src/coreclr/jit/morph.cpp b/src/coreclr/jit/morph.cpp
-index 9f9bb46f7..f597c2fb6 100644
+index 560ebd11e..acb06dbc5 100644
 --- a/src/coreclr/jit/morph.cpp
 +++ b/src/coreclr/jit/morph.cpp
 @@ -6409,7 +6409,7 @@ void Compiler::fgMorphTailCallViaJitHelper(GenTreeCall* call)
@@ -242,7 +242,7 @@ index 9f9bb46f7..f597c2fb6 100644
          }
  
          p = (*entryEnd == ',') ? entryEnd + 1 : entryEnd;
-@@ -6622,6 +6655,12 @@ int Compiler::zkCsrForPInvoke(GenTreeCall* call)
+@@ -6627,6 +6660,12 @@ int Compiler::zkCsrForPInvokeTarget(GenTreeCall* call, unsigned argCount)
      {
          return zkInlineCallTakes(csr, argCount) ? csr : -1;
      }
@@ -255,15 +255,7 @@ index 9f9bb46f7..f597c2fb6 100644
      if ((argCount != 1) && (argCount != 3))
      {
          return -1;
-@@ -6670,6 +6709,7 @@ bool Compiler::zkIsCsrPInvokeTarget(GenTreeCall* call)
- {
-     return (call->gtCallMethHnd != nullptr) && ((zkCsrInConfig(this, call, JitConfig.JitZkCsrPInvokes()) >= 0) ||
-                                                 (zkCsrInConfig(this, call, JitConfig.JitZkInlineCallPInvokes()) >= 0) ||
-+                                                (zkCsrInConfig(this, call, JitConfig.JitZkThunkCallPInvokes()) >= 0) ||
-                                                 (zkCsrInConfig(this, call, JitConfig.JitZkDelegationPInvokes()) >= 0));
- }
- 
-@@ -6695,6 +6735,49 @@ bool Compiler::zkIsInlineCallPInvoke(GenTreeCall* call)
+@@ -6695,6 +6734,49 @@ bool Compiler::zkIsInlineCallPInvoke(GenTreeCall* call)
      return (zkCsrForPInvoke(call) >= 0) && (zkCsrInConfig(this, call, JitConfig.JitZkInlineCallPInvokes()) >= 0);
  }
  
@@ -299,7 +291,7 @@ index 9f9bb46f7..f597c2fb6 100644
 +        return RBM_CALLEE_TRASH;
 +    }
 +    regMaskTP kill = RBM_A0;
-+    for (unsigned reg = 1; reg < 32; reg++)
++    for (unsigned reg = 0; reg < 32; reg++)
 +    {
 +        if ((written & ((uint64_t)1 << reg)) != 0)
 +        {

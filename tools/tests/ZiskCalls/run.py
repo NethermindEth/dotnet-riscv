@@ -27,6 +27,9 @@ unsafe static class Program
     static int Compare(ulong* a, ulong* b) => CompareWords(a, b);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    static int ComparePair(ulong* a, ulong* b, ulong* c, ulong* d) => CompareWords(a, b) ^ CompareWords(c, d);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     static void Hint(ulong* a, ulong* b, ulong* words) => DivisionHint(a, b, words);
 
     // `keep` is live across the call: a kill set without a3 lets it stay there, a full one moves it to s1.
@@ -56,7 +59,8 @@ unsafe static class Program
         ulong* w = stackalloc ulong[16];
         Copy((Words*)w, (Words*)(w + 8));
         Hint(w, w + 4, w + 8);
-        return Add(w, w + 4, w + 8) + Compare(w, w + 4) + (int)Divide(w, w + 4, w + 8, (ulong)args.Length) +
+        return Add(w, w + 4, w + 8) + Compare(w, w + 4) + ComparePair(w, w + 4, w + 8, w + 12) +
+               (int)Divide(w, w + 4, w + 8, (ulong)args.Length) +
                (int)DivideSigned(w, w + 4, w + 8, (ulong)args.Length) + Guarded(args.Length);
     }
 }
@@ -70,13 +74,23 @@ ZK_OPTIONS = [
     "JitZkNoGSCookie=1",
 ]
 
+INVALID_OPTIONS = [
+    # 0x880 is thunk-only. 0x886 is inline and requires three arguments.
+    "JitZkInlineCallPInvokes=zkvm_u256_le_add:880,CompareWords:886",
+    # x0 is outside the permitted caller-saved mask.
+    "JitZkThunkCallPInvokes=zkvm_u256_le_div:880:1",
+]
+
 # Each check: method, pattern (multi-line regex over its instructions), whether it must match with the options on
-# and with them off.
+# and with them off or invalid.
 CHECKS = [
     # The inline body sets no status: the declared one reads ZKVM_EOK.
     ("Add", r"csrs\s+0x886, a1\ncsrs\s+0x8e0, a0\ncsrs\s+0x8e1, a2\n(li\s+a0, 0x0|mv\s+a0, zero)\n", True, False),
-    ("Add", r"\bjalr?\b", False, True),
+    ("Add", r"(?m)^zkvm_u256_le_add$", False, True),
     ("Compare", r"csrr?s\s+a0, 0x814, a1\naddi\s+zero, a0, 0x20\n", True, False),
+    ("Compare", r"(?m)^CompareWords$", False, True),
+    # The first result lives across the second call. Both must start in the ABI return register.
+    ("ComparePair", r"(?s)csrrs\s+a0, 0x814, .*?\ncsrrs\s+a0, 0x814,", True, False),
     ("Hint", r"csrs\s+0x8f2, a0\ncsrs\s+0x8f2, a1\ncsrwi\s+0x8c0, 0x13\ncsrs\s+0x815, a2\naddi\s+zero, a2, 0x40\n",
      True, False),
     ("Divide", r"\bjalr?\b", True, True),
@@ -115,8 +129,8 @@ def method_body(asm, name):
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     (work / "probe.cs").write_text(source)
-    for enabled in (False, True):
-        options = [arg for option in (ZK_OPTIONS if enabled else []) for arg in ("--codegenopt", option)]
+    for mode, settings in (("off", []), ("on", ZK_OPTIONS), ("invalid", INVALID_OPTIONS)):
+        options = [arg for option in settings for arg in ("--codegenopt", option)]
         subprocess.run([os.environ.get("BFLAT", "bflat"), "build", "--arch", "riscv64", "--os", "linux",
                         "--libc", "musl", "--stdlib", "dotnet", "-c", "-Ot", "--no-reflection", "--no-pie",
                         *options, "-o", "probe.o", "probe.cs"], cwd=work, check=True)
@@ -125,10 +139,11 @@ with tempfile.TemporaryDirectory() as directory:
         failed = False
         for name, pattern, on, off in CHECKS:
             body = method_body(asm, name)
-            if bool(re.search(pattern, body)) != (on if enabled else off):
-                print(f"options {'on' if enabled else 'off'}: {name} {'lacks' if (on if enabled else off) else 'has'}"
+            expected = on if mode == "on" else off
+            if bool(re.search(pattern, body)) != expected:
+                print(f"options {mode}: {name} {'lacks' if expected else 'has'}"
                       f" /{pattern}/\n{body}", flush=True)
                 failed = True
         if failed:
             raise SystemExit(1)
-        print(f"options {'on' if enabled else 'off'}: passed", flush=True)
+        print(f"options {mode}: passed", flush=True)

@@ -13,7 +13,7 @@ On the Nethermind ZisK guest: -0.045% cost over 8 mainnet blocks, -0.060% over 6
 Regression test: tools/tests/ZiskCalls
 
 diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
-index d50a7a57c..acd167beb 100644
+index e8cb92908..587c9641c 100644
 --- a/src/coreclr/jit/compiler.h
 +++ b/src/coreclr/jit/compiler.h
 @@ -11246,6 +11246,15 @@ public:
@@ -33,7 +33,7 @@ index d50a7a57c..acd167beb 100644
          if (opts.compDbgEnC)
          {
 diff --git a/src/coreclr/jit/jitconfigvalues.h b/src/coreclr/jit/jitconfigvalues.h
-index 239e33c10..82f71a9cf 100644
+index 67514e75e..e766a801e 100644
 --- a/src/coreclr/jit/jitconfigvalues.h
 +++ b/src/coreclr/jit/jitconfigvalues.h
 @@ -603,6 +603,8 @@ RELEASE_CONFIG_STRING(JitZkInlineCallPInvokes, "JitZkInlineCallPInvokes")

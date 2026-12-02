@@ -16,6 +16,8 @@ program to an object file, first with no options and then with
   csrs 0x8e1, a2`, then the declared status set to 0, with no call and no moves.
 - `Compare`: the 32-byte DMA compare (`CompareWords:814`). Expected:
   `csrrs a0, 0x814, a1; addi zero, a0, 32`.
+- `ComparePair`: the first result is live across a second comparison. Both
+  comparisons write `a0` so the normal call-result move preserves the value.
 - `Hint`: the FCALL_UINT256_DIV hint (`DivisionHint:8c0`). Expected: the two
   operands on 0x8f2, `csrwi 0x8c0, 19`, and the 64-byte input copy to the third
   pointer.
@@ -28,9 +30,12 @@ program to an object file, first with no options and then with
 - `Guarded`: a method with a local buffer. With the options, it has no load of
   `__security_cookie`.
 
+A third build uses a thunk-only ID on one import and a three-argument ID on a
+two-argument import. Both keep their ordinary calls. A thunk mask containing
+`x0` also falls back to the full call kill set.
+
 Without the options, each method is an ordinary call or copy and `Guarded` loads
-the cookie. A toolchain without the patches fails every check that has the
-options on.
+the cookie.
 
 The sequences only have meaning under the ZisK transpiler, so the program is
 compiled, not run. The Nethermind ZisK guest runs them on real blocks with
