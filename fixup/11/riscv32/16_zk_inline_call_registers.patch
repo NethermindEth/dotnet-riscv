@@ -1,0 +1,108 @@
+riscv64 zkVM: a ZisK inline sequence reads its operands and writes its result in the registers the allocator chose
+
+JitZkInlineCallPInvokes left each argument's PUTARG_REG without a fixed register, but the node still
+defined a new value, so an operand that the method reads again was copied to a second register
+(`mv`) before the sequence. The result of the 32-byte DMA compare was fixed to a0, so a method that
+holds a live value there (the first argument of an interpreter handler) spilled it around the
+compare.
+
+Lowering now removes the PUTARG_REG of such an argument, and the sequence names the register the
+operand's own value is in. The call's result takes any register: the sequence writes it there, and
+the move from a0 that follows an ordinary call is not emitted.
+
+On the Nethermind ZisK guest: -0.015% proving cost over 8 mainnet blocks, -0.039% over 6 Sepolia blocks; ADD over 60M gas -2.2%, DIV -1.7%.
+
+Regression test: tools/tests/ZiskCalls
+
+diff --git a/src/coreclr/jit/codegenriscv64.cpp b/src/coreclr/jit/codegenriscv64.cpp
+index b7bd0dc89..9f9cc8533 100644
+--- a/src/coreclr/jit/codegenriscv64.cpp
++++ b/src/coreclr/jit/codegenriscv64.cpp
+@@ -6345,7 +6345,8 @@ void CodeGen::genCall(GenTreeCall* call)
+                 returnReg = REG_INTRET;
+             }
+ 
+-            if (call->GetRegNum() != returnReg)
++            // A zkVM inline sequence wrote its result to the call's own register (see genZkInlineCall).
++            if ((call->GetRegNum() != returnReg) && !(call->IsUnmanaged() && m_compiler->zkIsInlineCallPInvoke(call)))
+             {
+                 inst_Mov(returnType, call->GetRegNum(), returnReg, /* canSkip */ false);
+             }
+@@ -6378,12 +6379,13 @@ void CodeGen::genZkInlineCall(GenTreeCall* call, int csr)
+     for (unsigned i = 0; i < argCount; i++)
+     {
+         GenTree* argNode = call->gtArgs.GetArgByIndex(i)->GetLateNode();
+-        assert((argNode != nullptr) && argNode->OperIsPutArgReg());
++        assert(argNode != nullptr);
+         regs[i] = argNode->GetRegNum();
+     }
+ 
+     emitter*        emit   = GetEmitter();
+-    const regNumber result = (call->TypeIs(TYP_VOID) || call->IsUnusedValue()) ? REG_ZERO : REG_INTRET;
++    // The result goes to the register the allocator gave the call, which may be any (see LinearScan::BuildCall).
++    const regNumber result = (call->TypeIs(TYP_VOID) || call->IsUnusedValue()) ? REG_ZERO : call->GetRegNum();
+     if (csr == Compiler::ZK_XMEMCMP_CSR)
+     {
+         // The transpiler reads both operands before it writes the result, so the result may share a register.
+diff --git a/src/coreclr/jit/lower.cpp b/src/coreclr/jit/lower.cpp
+index c21fd03cd..2b39795fe 100644
+--- a/src/coreclr/jit/lower.cpp
++++ b/src/coreclr/jit/lower.cpp
+@@ -3026,7 +3026,17 @@ GenTree* Lowering::LowerCall(GenTree* node)
+             GenTree* argNode = arg.GetLateNode();
+             if (argNode->OperIsPutArgReg())
+             {
+-                argNode->SetRegNum(REG_NA);
++                GenTree* value = argNode->gtGetOp1();
++                if (value->isContained())
++                {
++                    argNode->SetRegNum(REG_NA);
++                }
++                else
++                {
++                    // The sequence reads the value's own register: a PUTARG_REG would copy a value that lives on.
++                    BlockRange().Remove(argNode);
++                    arg.SetLateNode(value);
++                }
+             }
+         }
+     }
+diff --git a/src/coreclr/jit/lsrabuild.cpp b/src/coreclr/jit/lsrabuild.cpp
+index b08c26d10..5f7172ccd 100644
+--- a/src/coreclr/jit/lsrabuild.cpp
++++ b/src/coreclr/jit/lsrabuild.cpp
+@@ -3203,6 +3203,16 @@ int LinearScan::BuildCallArgUses(GenTreeCall* call)
+             continue;
+         }
+ 
++#if defined(TARGET_RISCV)
++        // An argument of a zkVM inline sequence with no PUTARG_REG (see Lowering::LowerCall): the value itself.
++        if (call->IsUnmanaged() && m_compiler->zkIsInlineCallPInvoke(call))
++        {
++            srcCount++;
++            BuildUse(argNode);
++            continue;
++        }
++#endif
++
+         assert(!arg.AbiInfo.HasAnyRegisterSegment());
+         assert(argNode->OperIs(GT_PUTARG_STK));
+     }
+diff --git a/src/coreclr/jit/lsrariscv64.cpp b/src/coreclr/jit/lsrariscv64.cpp
+index 2f076ee59..906300442 100644
+--- a/src/coreclr/jit/lsrariscv64.cpp
++++ b/src/coreclr/jit/lsrariscv64.cpp
+@@ -1193,6 +1193,13 @@ int LinearScan::BuildCall(GenTreeCall* call)
+             assert(genCountBits(multiDstCandidates) > 0);
+             BuildCallDefsWithKills(call, dstCount, multiDstCandidates, killMask);
+         }
++        else if (call->IsUnmanaged() && m_compiler->zkIsInlineCallPInvoke(call))
++        {
++            // zkVM: an inline sequence writes its result to the register it names, so any register serves.
++            assert(dstCount == 1);
++            BuildKills(call, killMask);
++            BuildDef(call);
++        }
+         else
+         {
+             assert(dstCount == 1);

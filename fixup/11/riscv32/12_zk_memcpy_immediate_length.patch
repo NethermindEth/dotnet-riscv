@@ -1,0 +1,71 @@
+riscv64 zkVM: a ZisK DMA copy of constant length up to 2047 bytes takes the length as an immediate
+
+JitZkMemcpyCsr emits an unrolled block copy as the ZisK DMA sequence `csrrs x0, 0x813, src;
+add x0, dst, len`, with the length loaded into a register first. ZisK also has the immediate form
+`csrrs x0, 0x813, src; addi x0, dst, len` for a length up to 2047: the transpiler makes it one
+dma_xmemcpy, where the register form is a dma_memcpy that also stores the length to a parameter
+slot. A block copy of constant length that fits the immediate now takes the addi form, and needs no
+li of the length.
+
+On the Nethermind ZisK guest: -0.78% proving cost over 8 mainnet blocks, -0.82% over 6 Sepolia
+blocks.
+
+Regression test: tools/tests/ZiskCalls
+
+diff --git a/src/coreclr/jit/codegenriscv64.cpp b/src/coreclr/jit/codegenriscv64.cpp
+index 6adc7bb56..471640da6 100644
+--- a/src/coreclr/jit/codegenriscv64.cpp
++++ b/src/coreclr/jit/codegenriscv64.cpp
+@@ -5859,8 +5859,6 @@ void CodeGen::genCodeForCpBlkUnroll(GenTreeBlk* cpBlkNode)
+     bool zkNeedsSrcReg = false;
+     if (m_compiler->zkCpBlkUsesMemcpyCsr(cpBlkNode, &zkNeedsDstReg, &zkNeedsSrcReg))
+     {
+-        // ZisK DMA memcpy (JitZkMemcpyCsr): csrrs x0, 0x813, <source>; add x0, <destination>, <length>
+-        regNumber lenReg = internalRegisters.Extract(cpBlkNode, RBM_ALLINT);
+         regNumber dstReg = dstAddrBaseReg;
+         regNumber srcReg = srcAddrBaseReg;
+         if (zkNeedsDstReg)
+@@ -5888,9 +5886,24 @@ void CodeGen::genCodeForCpBlkUnroll(GenTreeBlk* cpBlkNode)
+             }
+         }
+         assert((dstReg != REG_NA) && (srcReg != REG_NA));
+-        instGen_Set_Reg_To_Imm(EA_PTRSIZE, lenReg, (ssize_t)size);
++        // A length that fits an immediate takes the addi form, which ZisK runs as one dma_xmemcpy step;
++        // the add form also stores the length to a parameter slot first.
++        const bool lengthIsImmediate = emitter::isValidSimm12(size);
++        regNumber  lenReg            = REG_NA;
++        if (!lengthIsImmediate)
++        {
++            lenReg = internalRegisters.Extract(cpBlkNode, RBM_ALLINT);
++            instGen_Set_Reg_To_Imm(EA_PTRSIZE, lenReg, (ssize_t)size);
++        }
+         emit->emitIns_R_R_I(INS_csrrs, EA_8BYTE, REG_ZERO, srcReg, 0x813);
+-        emit->emitIns_R_R_R(INS_add, EA_8BYTE, REG_ZERO, dstReg, lenReg);
++        if (lengthIsImmediate)
++        {
++            emit->emitIns_R_R_I(INS_addi, EA_8BYTE, REG_ZERO, dstReg, (ssize_t)size);
++        }
++        else
++        {
++            emit->emitIns_R_R_R(INS_add, EA_8BYTE, REG_ZERO, dstReg, lenReg);
++        }
+         return;
+     }
+ 
+diff --git a/src/coreclr/jit/lsrariscv64.cpp b/src/coreclr/jit/lsrariscv64.cpp
+index 760308d8c..2f076ee59 100644
+--- a/src/coreclr/jit/lsrariscv64.cpp
++++ b/src/coreclr/jit/lsrariscv64.cpp
+@@ -1363,8 +1363,10 @@ int LinearScan::BuildBlockStore(GenTreeBlk* blkNode)
+                     bool zkNeedsSrcReg = false;
+                     if (m_compiler->zkCpBlkUsesMemcpyCsr(blkNode, &zkNeedsDstReg, &zkNeedsSrcReg))
+                     {
+-                        // ZisK DMA memcpy idiom: a register for the length and one per address to materialize.
+-                        buildInternalIntRegisterDefForNode(blkNode);
++                        if (!emitter::isValidSimm12(size))
++                        {
++                            buildInternalIntRegisterDefForNode(blkNode);
++                        }
+                         if (zkNeedsDstReg)
+                         {
+                             buildInternalIntRegisterDefForNode(blkNode);

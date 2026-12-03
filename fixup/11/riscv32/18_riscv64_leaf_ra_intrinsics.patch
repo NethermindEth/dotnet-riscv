@@ -1,0 +1,38 @@
+riscv64: a method whose only non-leaf nodes are integer intrinsics or Zbb rotates keeps no return address (RiscV64ElideLeafRaSave)
+
+genComputeLeafRaElision refused every method with a GT_INTRINSIC, GT_ROL or GT_ROR node. A
+GT_INTRINSIC that reaches codegen is one instruction (clz, ctz, cpop, min, max, mulhu; the saturating
+casts take an LSRA register), and the floating-point ones are already excluded by
+compFloatingPointUsed. A rotate uses RA as a scratch register only without Zbb. Such a method now
+qualifies, so a handler that counts bits or rotates stores and reloads no RA.
+
+On the Nethermind ZisK guest: -0.012% cost over 8 mainnet blocks, -0.031% over 6 Sepolia blocks; DIV over 60M gas -1.4%.
+
+Regression test: tools/tests/ZiskCalls
+
+diff --git a/src/coreclr/jit/codegenriscv64.cpp b/src/coreclr/jit/codegenriscv64.cpp
+index 9f9cc8533..21bb4fa45 100644
+--- a/src/coreclr/jit/codegenriscv64.cpp
++++ b/src/coreclr/jit/codegenriscv64.cpp
+@@ -7707,7 +7707,7 @@ void CodeGen::genComputeLeafRaElision()
+             if ((node->OperIs(GT_CALL) && !node->AsCall()->IsFastTailCall() &&
+                  ((m_compiler->zkCsrForPInvoke(node->AsCall()) < 0) ||
+                   m_compiler->zkIsThunkCallPInvoke(node->AsCall()))) ||
+-                node->OperIs(GT_JMP, GT_INTRINSIC))
++                node->OperIs(GT_JMP))
+             {
+                 return;
+             }
+@@ -7719,7 +7719,11 @@ void CodeGen::genComputeLeafRaElision()
+             // (emitInsTernary) and a rotate (genCodeForShift). Compares and GT_MULHI do not:
+             // genCodeForCompare/genCodeForJumpCompare use REG_ZERO or LSRA registers and
+             // genCodeForMulHi an internal register (the .NET 10 compare codegen used RA).
+-            if (node->OperIs(GT_RETURNTRAP, GT_ROL, GT_ROR) || (node->OperIs(GT_MUL) && node->gtOverflowEx()))
++            // A GT_INTRINSIC that reaches codegen is one instruction (genIntrinsic; the saturating ones take an
++            // LSRA register), and so is a rotate under Zbb.
++            if (node->OperIs(GT_RETURNTRAP) ||
++                (node->OperIs(GT_ROL, GT_ROR) && !m_compiler->compOpportunisticallyDependsOn(InstructionSet_Zbb)) ||
++                (node->OperIs(GT_MUL) && node->gtOverflowEx()))
+             {
+                 return;
+             }

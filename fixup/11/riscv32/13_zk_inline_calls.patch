@@ -1,0 +1,337 @@
+riscv64 zkVM: ZisK inline zkvmcalls, the 32-byte DMA compare and the division hint (JitZkInlineCallPInvokes)
+
+ZisK 1.4 expands an inline zkvmcall (ids 0x850-0x8BF) at its call site: `csrrs x0, id, arg0` and
+then `csrrs x0, 0x8E0 + i - 1, arg(i)` for each later argument, each naming the register the
+argument is in. The body writes only memory, so nothing is called, saved or moved. A guest that
+calls the routine through a P/Invoke pays an ordinary call: the arguments go into a0-a2, every
+caller-saved register is killed, and a leaf method gets a frame.
+
+JitZkInlineCallPInvokes ("entrypoint:id,...", default empty = unchanged) lists the P/Invokes to emit
+as one of three ZisK inline forms:
+- an inline zkvmcall ID with its pointer argument count from the ZisK 1.4 call table;
+- id 0x814, two pointers and an int result: the 32-byte DMA compare,
+  `csrrs result, 0x814, b; addi x0, a, 32`;
+- id 0x8C0, three pointers: the FCALL_UINT256_DIV hint (fcall 19) on two 4-word operands, its
+  64-byte result copied to the third pointer with one dma_inputcpy. The hint is unchecked: the
+  caller verifies it, for example with arith256 and the compare.
+
+Lowering leaves the arguments' PUTARG_REG nodes without a register, LSRA allocates them as it
+would any use, and codegen consumes them in place instead of placing them in a0-a7. The call
+kills no register. A status the zkvmcall form is declared to return reads 0 (ZKVM_EOK): only the
+thunk form of a routine sets a0.
+
+On the Nethermind ZisK guest the EVM's wide ADD, SUB and MUL run as inline zkvmcalls, and DIV
+checks the hint with one arith256 and the compare: DIV over 60M gas of divisions -5.3% cost, -0.149%
+over 6 Sepolia blocks.
+
+Regression test: tools/tests/ZiskCalls
+
+diff --git a/src/coreclr/jit/codegen.h b/src/coreclr/jit/codegen.h
+index 482774ae9..3b3ca3604 100644
+--- a/src/coreclr/jit/codegen.h
++++ b/src/coreclr/jit/codegen.h
+@@ -1319,6 +1319,9 @@ protected:
+     void        genCallInstruction(GenTreeCall* call X86_ARG(target_ssize_t stackArgBytes));
+     void        genDefinePendingCallLabel(GenTreeCall* call);
+     void        genCallPlaceRegArgs(GenTreeCall* call);
++#if defined(TARGET_RISCV)
++    void        genZkInlineCall(GenTreeCall* call, int csr);
++#endif
+     void        genJmpPlaceArgs(GenTree* jmp);
+     void        genJmpPlaceVarArgs();
+     void        genCallFinally(BasicBlock* block);
+diff --git a/src/coreclr/jit/codegenriscv64.cpp b/src/coreclr/jit/codegenriscv64.cpp
+index 471640da6..3ecac8df4 100644
+--- a/src/coreclr/jit/codegenriscv64.cpp
++++ b/src/coreclr/jit/codegenriscv64.cpp
+@@ -6169,7 +6169,18 @@ void CodeGen::genCodeForInitBlkLoop(GenTreeBlk* initBlkNode)
+ //
+ void CodeGen::genCall(GenTreeCall* call)
+ {
+-    genCallPlaceRegArgs(call);
++    if (call->IsUnmanaged() && m_compiler->zkIsInlineCallPInvoke(call))
++    {
++        // zkVM: a ZisK inline sequence reads its arguments where the allocator left them (see Lowering::LowerCall).
++        for (CallArg& arg : call->gtArgs.LateArgs())
++        {
++            genConsumeReg(arg.GetLateNode());
++        }
++    }
++    else
++    {
++        genCallPlaceRegArgs(call);
++    }
+ 
+     // Insert a null check on "this" pointer if asked.
+     if (call->NeedsNullCheck())
+@@ -6350,6 +6361,58 @@ void CodeGen::genCall(GenTreeCall* call)
+     }
+ }
+ 
++//------------------------------------------------------------------------
++// genZkInlineCall: emit the ZisK inline sequence of a JitZkInlineCallPInvokes P/Invoke (see jitconfigvalues.h).
++//   The instructions of a sequence stay adjacent: the transpiler folds them into one operation.
++//
++// Arguments:
++//    call - the P/Invoke; its arguments are in the registers the allocator chose
++//    csr  - its JitZkInlineCallPInvokes id
++//
++void CodeGen::genZkInlineCall(GenTreeCall* call, int csr)
++{
++    const unsigned argCount = call->gtArgs.CountArgs();
++    regNumber      regs[MAX_REG_ARG];
++    assert(argCount <= MAX_REG_ARG);
++    for (unsigned i = 0; i < argCount; i++)
++    {
++        GenTree* argNode = call->gtArgs.GetArgByIndex(i)->GetLateNode();
++        assert((argNode != nullptr) && argNode->OperIsPutArgReg());
++        regs[i] = argNode->GetRegNum();
++    }
++
++    emitter*        emit   = GetEmitter();
++    const regNumber result = (call->TypeIs(TYP_VOID) || call->IsUnusedValue()) ? REG_ZERO : REG_INTRET;
++    if (csr == Compiler::ZK_XMEMCMP_CSR)
++    {
++        // The transpiler reads both operands before it writes the result, so the result may share a register.
++        emit->emitIns_R_R_I(INS_csrrs, EA_8BYTE, result, regs[1], csr);
++        emit->emitIns_R_R_I(INS_addi, EA_8BYTE, REG_ZERO, regs[0], 32);
++    }
++    else if (csr == Compiler::ZK_FCALL_CSR)
++    {
++        emit->emitIns_R_R_I(INS_csrrs, EA_8BYTE, REG_ZERO, regs[0], 0x8F2);
++        emit->emitIns_R_R_I(INS_csrrs, EA_8BYTE, REG_ZERO, regs[1], 0x8F2);
++        emit->emitIns_R_I_I(INS_csrrwi, EA_8BYTE, REG_ZERO, 19, csr);
++        emit->emitIns_R_R_I(INS_csrrs, EA_8BYTE, REG_ZERO, regs[2], 0x815);
++        emit->emitIns_R_R_I(INS_addi, EA_8BYTE, REG_ZERO, regs[2], 64);
++    }
++    else
++    {
++        for (unsigned i = 0; i < argCount; i++)
++        {
++            emit->emitIns_R_R_I(INS_csrrs, EA_8BYTE, REG_ZERO, regs[i],
++                                (i == 0) ? csr : (Compiler::ZK_ZKVMCALL_ARG_CSR + (int)i - 1));
++        }
++    }
++
++    // Only the compare writes a result; a status the other forms are declared to return is ZKVM_EOK.
++    if ((csr != Compiler::ZK_XMEMCMP_CSR) && (result != REG_ZERO))
++    {
++        instGen_Set_Reg_To_Zero(EA_PTRSIZE, result);
++    }
++}
++
+ //------------------------------------------------------------------------
+ // genCallInstruction - Generate instructions necessary to transfer control to the call.
+ //
+@@ -6378,6 +6441,11 @@ void CodeGen::genCallInstruction(GenTreeCall* call)
+             }
+             return;
+         }
++        if (m_compiler->zkIsInlineCallPInvoke(call))
++        {
++            genZkInlineCall(call, zkCsr);
++            return;
++        }
+         if (call->gtArgs.CountArgs() == 3)
+         {
+             // ZisK DMA copy, as libziskos' memmove/memcpy wrappers spell it: the CSR takes the source
+diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
+index 4a4419c43..7700bb2c5 100644
+--- a/src/coreclr/jit/compiler.h
++++ b/src/coreclr/jit/compiler.h
+@@ -7413,9 +7413,17 @@ private:
+ #if defined(TARGET_RISCV)
+     GenTree* fgRiscV64TryInlineNewArr(GenTreeCall* call, GenTree** preamble = nullptr);
+     int      zkCsrForPInvoke(GenTreeCall* call);
++    // ZisK CSRs of the JitZkInlineCallPInvokes forms (see jitconfigvalues.h).
++    static constexpr int ZK_ZKVMCALL_FIRST   = 0x850;
++    static constexpr int ZK_ZKVMCALL_LAST    = 0x8BF;
++    static constexpr int ZK_ZKVMCALL_ARG_CSR = 0x8E0;
++    static constexpr int ZK_XMEMCMP_CSR      = 0x814;
++    static constexpr int ZK_FCALL_CSR        = 0x8C0;
++    static bool          zkInlineCallTakes(int csr, unsigned argCount);
++    bool                 zkIsInlineCallPInvoke(GenTreeCall* call);
+     bool     zkIsHandlerSig(CORINFO_SIG_INFO* sig);
+     bool     compZkHandlerConv = false; // JitZkHandlerConv: this method takes its arguments in s1-s8
+-    bool     zkIsCsrPInvokeTarget(GenTreeCall* call);
++    int      zkCsrForPInvokeTarget(GenTreeCall* call, unsigned argCount);
+     bool     zkIsDelegationPInvoke(GenTreeCall* call);
+     bool     zkInitBlkUsesMemsetCsr(GenTreeBlk* blk, bool* needsAddrReg);
+     bool     zkCpBlkUsesMemcpyCsr(GenTreeBlk* blk, bool* needsDstReg, bool* needsSrcReg);
+diff --git a/src/coreclr/jit/importercalls.cpp b/src/coreclr/jit/importercalls.cpp
+index af1c3e994..f6d49a76c 100644
+--- a/src/coreclr/jit/importercalls.cpp
++++ b/src/coreclr/jit/importercalls.cpp
+@@ -7789,10 +7789,8 @@ void Compiler::impCheckForPInvokeCall(
+     }
+ 
+ #if defined(TARGET_RISCV)
+-    // zkVM: a precompile CSR write or an Airbender delegation (JitZkCsrPInvokes, JitZkDelegationPInvokes) takes the
+-    // call's place as one instruction, with no GC transition; one counted as having it costs the method a P/Invoke
+-    // frame variable and so a stack frame.
+-    if (zkIsCsrPInvokeTarget(call))
++    // The argument nodes are not available yet. Use the signature to make the same decision as lowering.
++    if ((call->gtCallMethHnd != nullptr) && (zkCsrForPInvokeTarget(call, sig->numArgs) >= 0))
+     {
+         suppressGCTransition = true;
+     }
+diff --git a/src/coreclr/jit/jitconfigvalues.h b/src/coreclr/jit/jitconfigvalues.h
+index 742e93ad1..9f8552d35 100644
+--- a/src/coreclr/jit/jitconfigvalues.h
++++ b/src/coreclr/jit/jitconfigvalues.h
+@@ -584,6 +584,18 @@ RELEASE_CONFIG_INTEGER(JitZkMemcpyCsr, "JitZkMemcpyCsr", 0)
+ // changes no general register. A three-argument entry (memmove/memcpy) is emitted in the ZisK
+ // DMA shape, `csrrs x0, csr, a1; add x0, a0, a2`. Empty (the default) leaves every P/Invoke a call.
+ RELEASE_CONFIG_STRING(JitZkCsrPInvokes, "JitZkCsrPInvokes")
++// zkVM (ZisK): entries "entrypoint:id" (id in hex, ','-separated) name the P/Invokes to emit as a ZisK inline
++// sequence, whose arguments stay in the registers the allocator gives them; nothing is called, and no register
++// changes but a used result (a status other than the compare's reads 0, ZKVM_EOK):
++// - ZisK 1.4 inline zkvmcall IDs with their declared pointer argument count: an inline zkvmcall, `csrrs x0, id, arg0` and then
++//   `csrrs x0, 0x8E0 + i - 1, arg(i)` for each later argument; the transpiler expands the routine body in place.
++// - id 0x814, two pointer arguments and an int result: a 32-byte DMA compare, `csrrs result, 0x814, arg1;
++//   addi x0, arg0, 32` (result 0 when the words are equal).
++// - id 0x8C0, three pointer arguments: the FCALL_UINT256_DIV hint (fcall 19) on two 4-word operands, with its
++//   64-byte result (quotient, then remainder) copied to arg2: `csrrs x0, 0x8F2, arg0; csrrs x0, 0x8F2, arg1;
++//   csrrwi x0, 0x8C0, 19; csrrs x0, 0x815, arg2; addi x0, arg2, 64`. The hint is unchecked: the caller verifies it.
++// Empty (the default) leaves every P/Invoke a call.
++RELEASE_CONFIG_STRING(JitZkInlineCallPInvokes, "JitZkInlineCallPInvokes")
+ // zkVM (Airbender): a delegation runs when a CSR is accessed with its operands already in x10-x12, and
+ // writes its result flag back to x12. Entries "entrypoint:csr" (csr in hex, ','-separated) name the
+ // three-argument P/Invokes to emit as `csrrw x0, csr, x0` (then `mv a0, a2` for a used result) instead
+diff --git a/src/coreclr/jit/lower.cpp b/src/coreclr/jit/lower.cpp
+index bbdac24be..c21fd03cd 100644
+--- a/src/coreclr/jit/lower.cpp
++++ b/src/coreclr/jit/lower.cpp
+@@ -3016,6 +3016,22 @@ GenTree* Lowering::LowerCall(GenTree* node)
+ 
+     LowerArgsForCall(call);
+ 
++#if defined(TARGET_RISCV)
++    // zkVM: a ZisK inline sequence names the registers its operands are in, so its arguments take no fixed
++    // register and the allocator keeps the caller's values where they are (see LinearScan::BuildPutArgReg).
++    if (call->IsUnmanaged() && m_compiler->zkIsInlineCallPInvoke(call))
++    {
++        for (CallArg& arg : call->gtArgs.LateArgs())
++        {
++            GenTree* argNode = arg.GetLateNode();
++            if (argNode->OperIsPutArgReg())
++            {
++                argNode->SetRegNum(REG_NA);
++            }
++        }
++    }
++#endif
++
+     // note that everything generated from this point might run AFTER the outgoing args are placed
+     GenTree* controlExpr          = nullptr;
+     bool     callWasExpandedEarly = false;
+diff --git a/src/coreclr/jit/lsrabuild.cpp b/src/coreclr/jit/lsrabuild.cpp
+index b80d85d04..031c99aae 100644
+--- a/src/coreclr/jit/lsrabuild.cpp
++++ b/src/coreclr/jit/lsrabuild.cpp
+@@ -3198,7 +3198,8 @@ int LinearScan::BuildCallArgUses(GenTreeCall* call)
+         if (argNode->OperIsPutArgReg())
+         {
+             srcCount++;
+-            BuildUse(argNode, genSingleTypeRegMask(argNode->GetRegNum()));
++            // An argument of a zkVM inline sequence (see Lowering::LowerCall) has no fixed register.
++            BuildUse(argNode, (argNode->GetRegNum() == REG_NA) ? RBM_NONE : genSingleTypeRegMask(argNode->GetRegNum()));
+             continue;
+         }
+ 
+@@ -4566,6 +4567,15 @@ int LinearScan::BuildPutArgReg(GenTreeUnOp* node)
+     assert(node != nullptr);
+     assert(node->OperIsPutArgReg());
+     regNumber argReg = node->GetRegNum();
++#if defined(TARGET_RISCV)
++    // An argument of a zkVM inline sequence (see Lowering::LowerCall) may be in any register.
++    if (argReg == REG_NA)
++    {
++        BuildUse(node->gtGetOp1());
++        BuildDef(node);
++        return 1;
++    }
++#endif
+     assert(argReg != REG_NA);
+     bool     isSpecialPutArg = false;
+     int      srcCount        = 1;
+diff --git a/src/coreclr/jit/morph.cpp b/src/coreclr/jit/morph.cpp
+index 720f1b528..560ebd11e 100644
+--- a/src/coreclr/jit/morph.cpp
++++ b/src/coreclr/jit/morph.cpp
+@@ -6408,7 +6408,8 @@ void Compiler::fgMorphTailCallViaJitHelper(GenTreeCall* call)
+ // Return Value:
+ //    The CSR number when `call` is an unmanaged call whose entry point is listed in
+ //    JitZkCsrPInvokes and takes one argument (the operand address) or three (the ZisK DMA
+-//    copy shape: destination, source, length); otherwise -1.
++//    copy shape: destination, source, length), or listed in JitZkInlineCallPInvokes with the
++//    arguments its form takes; otherwise -1.
+ //
+ // Notes:
+ //    See JitZkCsrPInvokes. The decision is purely name based, so it is cheap enough to ask
+@@ -6611,15 +6612,26 @@ int Compiler::zkCsrForPInvoke(GenTreeCall* call)
+     {
+         return -1;
+     }
++    return zkCsrForPInvokeTarget(call, call->gtArgs.CountArgs());
++}
++
++// The importer also asks before the argument nodes have been created.
++int Compiler::zkCsrForPInvokeTarget(GenTreeCall* call, unsigned argCount)
++{
+     // One argument: the operand block address goes into the CSR. Three arguments: the ZisK DMA
+     // shape (memmove/memcpy), `csrrs x0, csr, src; add x0, dst, len` - see genCallInstruction.
+     // A delegation (JitZkDelegationPInvokes) takes three, in a0-a2.
+-    const unsigned argCount = call->gtArgs.CountArgs();
++    // An inline call (JitZkInlineCallPInvokes) takes what its form does, in any registers.
++    int csr = zkCsrInConfig(this, call, JitConfig.JitZkInlineCallPInvokes());
++    if (csr >= 0)
++    {
++        return zkInlineCallTakes(csr, argCount) ? csr : -1;
++    }
+     if ((argCount != 1) && (argCount != 3))
+     {
+         return -1;
+     }
+-    int csr = zkCsrInConfig(this, call, JitConfig.JitZkCsrPInvokes());
++    csr = zkCsrInConfig(this, call, JitConfig.JitZkCsrPInvokes());
+     if ((csr < 0) && (argCount == 3))
+     {
+         csr = zkCsrInConfig(this, call, JitConfig.JitZkDelegationPInvokes());
+@@ -6656,13 +6668,31 @@ bool Compiler::zkIsHandlerSig(CORINFO_SIG_INFO* sig)
+ }
+ 
+ //------------------------------------------------------------------------
+-// zkIsCsrPInvokeTarget: does `call` name a P/Invoke listed in JitZkCsrPInvokes or JitZkDelegationPInvokes?
+-//   Unlike zkCsrForPInvoke it reads only the target, so the importer can ask before the arguments are in place.
++// zkInlineCallTakes: does the JitZkInlineCallPInvokes form of `csr` take `argCount` arguments?
++//
++bool Compiler::zkInlineCallTakes(int csr, unsigned argCount)
++{
++    // ZisK v1.4.0-alpha, definitions/src/zkvmcall.rs (ZKVMCALLS). Zero denotes a non-inline ID.
++    static constexpr uint8_t inlineArgs[][16] = {
++        {0, 0, 0, 0, 0, 3, 3, 3, 0, 0, 0, 4, 4, 0, 0, 0}, // 0x860
++        {0, 3, 3, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 3, 3}, // 0x870
++        {0, 0, 0, 0, 0, 0, 3, 3, 3, 4, 4, 0, 3, 3, 3, 3}, // 0x880
++        {3, 2, 3, 3, 3, 2, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0}, // 0x890
++    };
++    if ((csr >= 0x860) && (csr <= 0x89F))
++    {
++        return (argCount != 0) && (inlineArgs[(csr - 0x860) >> 4][csr & 0xF] == argCount);
++    }
++    return ((csr == ZK_XMEMCMP_CSR) && (argCount == 2)) || ((csr == ZK_FCALL_CSR) && (argCount == 3));
++}
++
++//------------------------------------------------------------------------
++// zkIsInlineCallPInvoke: is `call` a P/Invoke listed in JitZkInlineCallPInvokes, emitted as a ZisK inline
++//   sequence on whatever registers its arguments are in?
+ //
+-bool Compiler::zkIsCsrPInvokeTarget(GenTreeCall* call)
++bool Compiler::zkIsInlineCallPInvoke(GenTreeCall* call)
+ {
+-    return (call->gtCallMethHnd != nullptr) && ((zkCsrInConfig(this, call, JitConfig.JitZkCsrPInvokes()) >= 0) ||
+-                                                (zkCsrInConfig(this, call, JitConfig.JitZkDelegationPInvokes()) >= 0));
++    return (zkCsrForPInvoke(call) >= 0) && (zkCsrInConfig(this, call, JitConfig.JitZkInlineCallPInvokes()) >= 0);
+ }
+ 
+ //------------------------------------------------------------------------
