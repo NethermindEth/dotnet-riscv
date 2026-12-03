@@ -1,0 +1,82 @@
+riscv64 zkVM: a DMA copy P/Invoke (JitZkCsrPInvokes, three operands) takes them in any registers
+
+The three-operand form of JitZkCsrPInvokes is the ZisK DMA copy, `csrrs x0, id, source; add x0,
+destination, length`. It was emitted on a0-a2, so a method that holds live values there (the first
+three arguments of an interpreter handler) spilled them around every copy. It is now an inline
+sequence as the one-operand form: the two instructions name the registers the operands are in. A
+declared result is the destination, as memmove's.
+
+On the Nethermind ZisK guest: -0.141% cost over 8 mainnet blocks, -0.114% over 6 Sepolia blocks; CODECOPY of 32 bytes over 60M gas -5.4%.
+
+Regression test: tools/tests/ZiskCalls
+
+diff --git a/src/coreclr/jit/codegenriscv64.cpp b/src/coreclr/jit/codegenriscv64.cpp
+index 21bb4fa45..990fc0560 100644
+--- a/src/coreclr/jit/codegenriscv64.cpp
++++ b/src/coreclr/jit/codegenriscv64.cpp
+@@ -6386,6 +6386,26 @@ void CodeGen::genZkInlineCall(GenTreeCall* call, int csr)
+     emitter*        emit   = GetEmitter();
+     // The result goes to the register the allocator gave the call, which may be any (see LinearScan::BuildCall).
+     const regNumber result = (call->TypeIs(TYP_VOID) || call->IsUnusedValue()) ? REG_ZERO : call->GetRegNum();
++    if (m_compiler->zkIsCsrListPInvoke(call))
++    {
++        if (argCount == 3)
++        {
++            // ZisK DMA copy (destination, source, length): the CSR takes the source and the following
++            // `add x0, dst, len` carries the other two operands. A declared result is the destination, as memmove's.
++            emit->emitIns_R_R_I(INS_csrrs, EA_8BYTE, REG_ZERO, regs[1], csr);
++            emit->emitIns_R_R_R(INS_add, EA_8BYTE, REG_ZERO, regs[0], regs[2]);
++            if (result != REG_ZERO)
++            {
++                inst_Mov(TYP_I_IMPL, result, regs[0], /* canSkip */ true);
++            }
++        }
++        else
++        {
++            emit->emitIns_R_R_I(INS_csrrs, EA_8BYTE, REG_ZERO, regs[0], csr);
++        }
++        return;
++    }
++
+     if (csr == Compiler::ZK_XMEMCMP_CSR)
+     {
+         // The transpiler reads both operands before it writes the result, so the result may share a register.
+diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
+index 587c9641c..2808a3018 100644
+--- a/src/coreclr/jit/compiler.h
++++ b/src/coreclr/jit/compiler.h
+@@ -7421,6 +7421,7 @@ private:
+     static constexpr int ZK_FCALL_CSR        = 0x8C0;
+     static bool          zkInlineCallTakes(int csr, unsigned argCount);
+     bool                 zkIsInlineCallPInvoke(GenTreeCall* call);
++    bool                 zkIsCsrListPInvoke(GenTreeCall* call);
+     bool     zkIsHandlerSig(CORINFO_SIG_INFO* sig);
+     bool     compZkHandlerConv = false; // JitZkHandlerConv: this method takes its arguments in s1-s8
+     int      zkCsrForPInvokeTarget(GenTreeCall* call, unsigned argCount);
+diff --git a/src/coreclr/jit/morph.cpp b/src/coreclr/jit/morph.cpp
+index 4d9aa8d37..318efee95 100644
+--- a/src/coreclr/jit/morph.cpp
++++ b/src/coreclr/jit/morph.cpp
+@@ -6739,9 +6739,19 @@ bool Compiler::zkIsInlineCallPInvoke(GenTreeCall* call)
+     {
+         return true;
+     }
+-    // A precompile of one operand (JitZkCsrPInvokes) is one CSR write that names its operand's register and
+-    // writes memory only, so it takes the operand where it is too.
+-    return call->TypeIs(TYP_VOID) && (call->gtArgs.CountArgs() == 1) &&
++    return zkIsCsrListPInvoke(call);
++}
++
++//------------------------------------------------------------------------
++// zkIsCsrListPInvoke: is `call` a JitZkCsrPInvokes P/Invoke that names the registers its operands are in?
++//   A precompile of one operand is one CSR write, and a DMA copy of three is the CSR write and an `add`:
++//   each writes memory only, so it takes its operands where they are, as an inline sequence does.
++//
++bool Compiler::zkIsCsrListPInvoke(GenTreeCall* call)
++{
++    const unsigned argCount = call->gtArgs.CountArgs();
++    return (zkCsrForPInvoke(call) >= 0) && ((call->TypeIs(TYP_VOID) && (argCount == 1)) || (argCount == 3)) &&
++           (zkCsrInConfig(this, call, JitConfig.JitZkInlineCallPInvokes()) < 0) &&
+            (zkCsrInConfig(this, call, JitConfig.JitZkThunkCallPInvokes()) < 0) &&
+            (zkCsrInConfig(this, call, JitConfig.JitZkCsrPInvokes()) >= 0);
+ }

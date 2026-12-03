@@ -6,7 +6,8 @@ import re
 import subprocess
 import tempfile
 
-source = """using System.Runtime.CompilerServices;
+source = """using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 unsafe static class Program
@@ -16,12 +17,42 @@ unsafe static class Program
     [DllImport("*")] static extern void DivisionHint(ulong* a, ulong* b, ulong* words);
     [DllImport("*")] static extern int zkvm_u256_le_div(ulong* a, ulong* b, ulong* quotient);
     [DllImport("*")] static extern int zkvm_u256_le_sdiv(ulong* a, ulong* b, ulong* quotient);
+    [DllImport("*")] static extern void Precompile(ulong* block);
+    [DllImport("*")] static extern void CopyBytes(byte* destination, byte* source, nuint length);
 
     struct Words { public ulong A, B, C, D, E, F, G, H; }
 
     // The operands are in a1, a0, a2, out of the ABI order: an inline call reads them where they are.
     [MethodImpl(MethodImplOptions.NoInlining)]
     static int Add(ulong* b, ulong* a, ulong* result) => zkvm_u256_le_add(a, b, result);
+
+    // Both operands are read after the call: the sequence names the registers they are in, with no copy.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ulong AddAndRead(ulong* a, ulong* b, ulong* result)
+    {
+        zkvm_u256_le_add(a, b, result);
+        return *a + *b;
+    }
+
+    // `keep` is in a0, where a call would need the block.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ulong Run(ulong keep, ulong* block)
+    {
+        Precompile(block);
+        return keep;
+    }
+
+    // As `Run`, for the three operands of a DMA copy.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ulong Move(ulong keep, byte* destination, byte* source, nuint length)
+    {
+        CopyBytes(destination, source, length);
+        return keep;
+    }
+
+    // One instruction, with no call: the method is a leaf.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Bits(ulong value) => BitOperations.PopCount(value);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     static int Compare(ulong* a, ulong* b) => CompareWords(a, b);
@@ -60,6 +91,8 @@ unsafe static class Program
         Copy((Words*)w, (Words*)(w + 8));
         Hint(w, w + 4, w + 8);
         return Add(w, w + 4, w + 8) + Compare(w, w + 4) + ComparePair(w, w + 4, w + 8, w + 12) +
+               (int)AddAndRead(w, w + 4, w + 8) + (int)Run((ulong)args.Length, w) + Bits((ulong)args.Length) +
+               (int)Move((ulong)args.Length, (byte*)w, (byte*)(w + 8), (nuint)args.Length) +
                (int)Divide(w, w + 4, w + 8, (ulong)args.Length) +
                (int)DivideSigned(w, w + 4, w + 8, (ulong)args.Length) + Guarded(args.Length);
     }
@@ -72,6 +105,8 @@ ZK_OPTIONS = [
     # t0 and a0 for the unsigned routine; the signed one gives no mask and kills what any call does.
     "JitZkThunkCallPInvokes=zkvm_u256_le_div:880:420,zkvm_u256_le_sdiv:883",
     "JitZkNoGSCookie=1",
+    "JitZkCsrPInvokes=Precompile:801,CopyBytes:813",
+    "RiscV64ElideLeafRaSave=1",
 ]
 
 INVALID_OPTIONS = [
@@ -89,8 +124,15 @@ CHECKS = [
     ("Add", r"(?m)^zkvm_u256_le_add$", False, True),
     ("Compare", r"csrr?s\s+a0, 0x814, a1\naddi\s+zero, a0, 0x20\n", True, False),
     ("Compare", r"(?m)^CompareWords$", False, True),
-    # The first result lives across the second call. Both must start in the ABI return register.
-    ("ComparePair", r"(?s)csrrs\s+a0, 0x814, .*?\ncsrrs\s+a0, 0x814,", True, False),
+    # The first result lives across the second sequence, which writes its own to another register.
+    ("ComparePair", r"(?s)csrrs\s+(\w+), 0x814, .*?\ncsrrs\s+(?!\1,)\w+, 0x814,", True, False),
+    ("AddAndRead", r"csrs\s+0x886, a0\ncsrs\s+0x8e0, a1\ncsrs\s+0x8e1, a2\n", True, False),
+    ("Run", r"csrs\s+0x801, a1\n", True, False),
+    ("Run", r"(?m)^Precompile$", False, True),
+    ("Move", r"csrs\s+0x813, a2\nadd\s+zero, a1, a3\n", True, False),
+    ("Move", r"(?m)^CopyBytes$", False, True),
+    ("Bits", r"\bcpop\b", True, True),
+    ("Bits", r"sd\s+ra,", False, True),
     ("Hint", r"csrs\s+0x8f2, a0\ncsrs\s+0x8f2, a1\ncsrwi\s+0x8c0, 0x13\ncsrs\s+0x815, a2\naddi\s+zero, a2, 0x40\n",
      True, False),
     ("Divide", r"\bjalr?\b", True, True),
@@ -132,9 +174,9 @@ with tempfile.TemporaryDirectory() as directory:
     for mode, settings in (("off", []), ("on", ZK_OPTIONS), ("invalid", INVALID_OPTIONS)):
         options = [arg for option in settings for arg in ("--codegenopt", option)]
         subprocess.run([os.environ.get("BFLAT", "bflat"), "build", "--arch", "riscv64", "--os", "linux",
-                        "--libc", "musl", "--stdlib", "dotnet", "-c", "-Ot", "--no-reflection", "--no-pie",
+                        "--libc", "musl", "--stdlib", "dotnet", "-c", "-Ot", "--no-reflection", "--no-pie", "-m", "zbb",
                         *options, "-o", "probe.o", "probe.cs"], cwd=work, check=True)
-        asm = subprocess.check_output([os.environ.get("OBJDUMP", "llvm-objdump"), "-d", "-r", "--no-show-raw-insn",
+        asm = subprocess.check_output([os.environ.get("OBJDUMP", "llvm-objdump"), "-d", "-r", "--mattr=+zbb", "--no-show-raw-insn",
                                        "probe.o"], cwd=work, text=True)
         failed = False
         for name, pattern, on, off in CHECKS:

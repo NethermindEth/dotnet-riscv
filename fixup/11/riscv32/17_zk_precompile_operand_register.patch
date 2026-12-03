@@ -1,0 +1,36 @@
+riscv64 zkVM: a precompile of one operand (JitZkCsrPInvokes) takes it in any register
+
+A JitZkCsrPInvokes precompile of one operand is the single instruction `csrrs x0, id, operand`, which
+writes memory only. It was emitted on a0, the operand's ABI register, so a method that holds a live
+value in a0 saved it and moved the operand in. Such a P/Invoke with no result is now an inline
+sequence (see JitZkInlineCallPInvokes): the instruction names the register the operand is in.
+
+On the Nethermind ZisK guest: -0.044% cost over 8 mainnet blocks, -0.057% over 6 Sepolia blocks; DIV over 60M gas -1.4%.
+
+Regression test: tools/tests/ZiskCalls
+
+diff --git a/src/coreclr/jit/morph.cpp b/src/coreclr/jit/morph.cpp
+index acb06dbc5..4d9aa8d37 100644
+--- a/src/coreclr/jit/morph.cpp
++++ b/src/coreclr/jit/morph.cpp
+@@ -6731,7 +6731,19 @@ bool Compiler::zkInlineCallTakes(int csr, unsigned argCount)
+ //
+ bool Compiler::zkIsInlineCallPInvoke(GenTreeCall* call)
+ {
+-    return (zkCsrForPInvoke(call) >= 0) && (zkCsrInConfig(this, call, JitConfig.JitZkInlineCallPInvokes()) >= 0);
++    if (zkCsrForPInvoke(call) < 0)
++    {
++        return false;
++    }
++    if (zkCsrInConfig(this, call, JitConfig.JitZkInlineCallPInvokes()) >= 0)
++    {
++        return true;
++    }
++    // A precompile of one operand (JitZkCsrPInvokes) is one CSR write that names its operand's register and
++    // writes memory only, so it takes the operand where it is too.
++    return call->TypeIs(TYP_VOID) && (call->gtArgs.CountArgs() == 1) &&
++           (zkCsrInConfig(this, call, JitConfig.JitZkThunkCallPInvokes()) < 0) &&
++           (zkCsrInConfig(this, call, JitConfig.JitZkCsrPInvokes()) >= 0);
+ }
+ 
+ //------------------------------------------------------------------------
