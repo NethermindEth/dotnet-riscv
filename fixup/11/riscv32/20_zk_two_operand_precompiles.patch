@@ -1,0 +1,84 @@
+riscv64 zkVM: a precompile of two operands (JitZkCsrPInvokes) is emitted in place
+
+Since ZisK 1.4, sha256-f and the curve and complex-field precompiles take two operand addresses:
+`csrrs x0, id, a` and then `add x0, b, x0`. The transpiler folds the pair into one precompile step
+and reads both registers from the two instructions, so any registers serve. The JIT emitted a
+JitZkCsrPInvokes entry only for one or three arguments, so a two-argument P/Invoke stayed an
+ordinary call into the libziskos wrapper: a `jal`, the CSR pair, a `ret`, the operands moved into
+a0-a1 and every caller-saved register killed. Such a P/Invoke with no result is now an inline
+sequence on the registers its operands are in.
+
+On the Nethermind ZisK guest, with its SHA-256 import listed (syscall_sha256_f:805): -0.065% cost
+over 8 mainnet blocks, -0.091% over 6 Sepolia blocks.
+
+Regression test: tools/tests/ZiskCalls
+
+diff --git a/src/coreclr/jit/codegenriscv64.cpp b/src/coreclr/jit/codegenriscv64.cpp
+index 990fc0560..e0e45856f 100644
+--- a/src/coreclr/jit/codegenriscv64.cpp
++++ b/src/coreclr/jit/codegenriscv64.cpp
+@@ -6399,6 +6399,13 @@ void CodeGen::genZkInlineCall(GenTreeCall* call, int csr)
+                 inst_Mov(TYP_I_IMPL, result, regs[0], /* canSkip */ true);
+             }
+         }
++        else if (argCount == 2)
++        {
++            // ZisK 1.4 two-operand precompile (sha256-f, the curve ops): the CSR takes the first
++            // operand and the following `add x0, b, x0` carries the second.
++            emit->emitIns_R_R_I(INS_csrrs, EA_8BYTE, REG_ZERO, regs[0], csr);
++            emit->emitIns_R_R_R(INS_add, EA_8BYTE, REG_ZERO, regs[1], REG_ZERO);
++        }
+         else
+         {
+             emit->emitIns_R_R_I(INS_csrrs, EA_8BYTE, REG_ZERO, regs[0], csr);
+diff --git a/src/coreclr/jit/morph.cpp b/src/coreclr/jit/morph.cpp
+index 318efee95..30886654a 100644
+--- a/src/coreclr/jit/morph.cpp
++++ b/src/coreclr/jit/morph.cpp
+@@ -6407,7 +6407,8 @@ void Compiler::fgMorphTailCallViaJitHelper(GenTreeCall* call)
+ //
+ // Return Value:
+ //    The CSR number when `call` is an unmanaged call whose entry point is listed in
+-//    JitZkCsrPInvokes and takes one argument (the operand address) or three (the ZisK DMA
++//    JitZkCsrPInvokes and takes one argument (the operand address), two with no result (the
++//    ZisK 1.4 two-operand precompiles: `csrrs x0, id, a; add x0, b, x0`) or three (the ZisK DMA
+ //    copy shape: destination, source, length), or listed in JitZkInlineCallPInvokes with the
+ //    arguments its form takes, or listed in JitZkThunkCallPInvokes; otherwise -1.
+ //
+@@ -6651,7 +6652,8 @@ int Compiler::zkCsrForPInvoke(GenTreeCall* call)
+ // The importer also asks before the argument nodes have been created.
+ int Compiler::zkCsrForPInvokeTarget(GenTreeCall* call, unsigned argCount)
+ {
+-    // One argument: the operand block address goes into the CSR. Three arguments: the ZisK DMA
++    // One argument: the operand block address goes into the CSR. Two arguments: a two-operand precompile,
++    // `csrrs x0, csr, a; add x0, b, x0` - see genZkInlineCall. Three arguments: the ZisK DMA
+     // shape (memmove/memcpy), `csrrs x0, csr, src; add x0, dst, len` - see genCallInstruction.
+     // A delegation (JitZkDelegationPInvokes) takes three, in a0-a2.
+     // An inline call (JitZkInlineCallPInvokes) takes what its form does, in any registers.
+@@ -6666,11 +6668,16 @@ int Compiler::zkCsrForPInvokeTarget(GenTreeCall* call, unsigned argCount)
+     {
+         return ((csr >= ZK_ZKVMCALL_FIRST) && (csr <= ZK_ZKVMCALL_LAST) && (argCount <= MAX_REG_ARG)) ? csr : -1;
+     }
+-    if ((argCount != 1) && (argCount != 3))
++    if ((argCount < 1) || (argCount > 3))
+     {
+         return -1;
+     }
+     csr = zkCsrInConfig(this, call, JitConfig.JitZkCsrPInvokes());
++    // A precompile of two operands writes memory only; one declared to return a value has no form.
++    if ((csr >= 0) && (argCount == 2) && !call->TypeIs(TYP_VOID))
++    {
++        return -1;
++    }
+     if ((csr < 0) && (argCount == 3))
+     {
+         csr = zkCsrInConfig(this, call, JitConfig.JitZkDelegationPInvokes());
+@@ -6750,7 +6757,7 @@ bool Compiler::zkIsInlineCallPInvoke(GenTreeCall* call)
+ bool Compiler::zkIsCsrListPInvoke(GenTreeCall* call)
+ {
+     const unsigned argCount = call->gtArgs.CountArgs();
+-    return (zkCsrForPInvoke(call) >= 0) && ((call->TypeIs(TYP_VOID) && (argCount == 1)) || (argCount == 3)) &&
++    return (zkCsrForPInvoke(call) >= 0) && ((call->TypeIs(TYP_VOID) && (argCount <= 2)) || (argCount == 3)) &&
+            (zkCsrInConfig(this, call, JitConfig.JitZkInlineCallPInvokes()) < 0) &&
+            (zkCsrInConfig(this, call, JitConfig.JitZkThunkCallPInvokes()) < 0) &&
+            (zkCsrInConfig(this, call, JitConfig.JitZkCsrPInvokes()) >= 0);

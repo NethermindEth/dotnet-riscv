@@ -26,6 +26,11 @@ checks the instructions of each method:
 - `Move`: a DMA copy of three operands (`CopyBytes:813` in `JitZkCsrPInvokes`)
   whose operands are in a1, a2 and a3 while a0 holds a live value. Expected:
   `csrs 0x813, a2; add zero, a1, a3`.
+- `Hash`: a precompile of two operands (`Compress:805` in `JitZkCsrPInvokes`,
+  the ZisK 1.4 sha256-f shape) whose operands are in a1 and a2 while a0 holds a
+  live value. Expected: `csrs 0x805, a1; add zero, a2, zero`.
+- `HashStatus`: the same precompile declared to return a value. It has no
+  inline form, so it stays a call with the options on and off.
 - `Bits`: a leaf method that counts bits. Expected: `cpop`, and with the
   options no store of `ra`.
 - `Hint`: the FCALL_UINT256_DIV hint (`DivisionHint:8c0`). Expected: the two

@@ -19,6 +19,8 @@ unsafe static class Program
     [DllImport("*")] static extern int zkvm_u256_le_sdiv(ulong* a, ulong* b, ulong* quotient);
     [DllImport("*")] static extern void Precompile(ulong* block);
     [DllImport("*")] static extern void CopyBytes(byte* destination, byte* source, nuint length);
+    [DllImport("*")] static extern void Compress(ulong* state, ulong* input);
+    [DllImport("*")] static extern int CompressStatus(ulong* state, ulong* input);
 
     struct Words { public ulong A, B, C, D, E, F, G, H; }
 
@@ -49,6 +51,18 @@ unsafe static class Program
         CopyBytes(destination, source, length);
         return keep;
     }
+
+    // As `Run`, for the two operands of a ZisK 1.4 precompile such as sha256-f.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ulong Hash(ulong keep, ulong* state, ulong* input)
+    {
+        Compress(state, input);
+        return keep;
+    }
+
+    // A two-operand precompile declared to return a value has no inline form: it stays a call.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int HashStatus(ulong* state, ulong* input) => CompressStatus(state, input);
 
     // One instruction, with no call: the method is a leaf.
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -93,6 +107,7 @@ unsafe static class Program
         return Add(w, w + 4, w + 8) + Compare(w, w + 4) + ComparePair(w, w + 4, w + 8, w + 12) +
                (int)AddAndRead(w, w + 4, w + 8) + (int)Run((ulong)args.Length, w) + Bits((ulong)args.Length) +
                (int)Move((ulong)args.Length, (byte*)w, (byte*)(w + 8), (nuint)args.Length) +
+               (int)Hash((ulong)args.Length, w, w + 4) + HashStatus(w, w + 4) +
                (int)Divide(w, w + 4, w + 8, (ulong)args.Length) +
                (int)DivideSigned(w, w + 4, w + 8, (ulong)args.Length) + Guarded(args.Length);
     }
@@ -105,7 +120,7 @@ ZK_OPTIONS = [
     # t0 and a0 for the unsigned routine; the signed one gives no mask and kills what any call does.
     "JitZkThunkCallPInvokes=zkvm_u256_le_div:880:420,zkvm_u256_le_sdiv:883",
     "JitZkNoGSCookie=1",
-    "JitZkCsrPInvokes=Precompile:801,CopyBytes:813",
+    "JitZkCsrPInvokes=Precompile:801,CopyBytes:813,Compress:805,CompressStatus:805",
     "RiscV64ElideLeafRaSave=1",
 ]
 
@@ -131,6 +146,9 @@ CHECKS = [
     ("Run", r"(?m)^Precompile$", False, True),
     ("Move", r"csrs\s+0x813, a2\nadd\s+zero, a1, a3\n", True, False),
     ("Move", r"(?m)^CopyBytes$", False, True),
+    ("Hash", r"csrs\s+0x805, a1\nadd\s+zero, a2, zero\n", True, False),
+    ("Hash", r"(?m)^Compress$", False, True),
+    ("HashStatus", r"(?m)^CompressStatus$", True, True),
     ("Bits", r"\bcpop\b", True, True),
     ("Bits", r"sd\s+ra,", False, True),
     ("Hint", r"csrs\s+0x8f2, a0\ncsrs\s+0x8f2, a1\ncsrwi\s+0x8c0, 0x13\ncsrs\s+0x815, a2\naddi\s+zero, a2, 0x40\n",
